@@ -56,16 +56,58 @@ public class Survival implements Listener {
         return n == null ? null : Bukkit.getWorld(n);
     }
 
-    private boolean isSv(World w) { return w.equals(world()) || w.equals(lobbyWorld()); }
+    private boolean isLobbyWorld(World w) { return w.equals(lobbyWorld()) || mm.data.getStringList("sv.oldlobbies").contains(w.getName()); }
+    boolean isSv(World w) { return w.equals(world()) || isLobbyWorld(w); }
     boolean in(Player p) { return isSv(p.getWorld()); }
-    boolean inLobby(Player p) { return p.getWorld().equals(lobbyWorld()); }
-    private Location lobbySpawn() { return new Location(lobbyWorld(), 0.5, 101, 0.5, 0, 0); }
+    boolean inLobby(Player p) { return isLobbyWorld(p.getWorld()); }
+    private Location lobbySpawn() {
+        Location l = MultiMode.loc(mm.data.getString("sv.lobbyspawn"));
+        return l != null ? l : new Location(lobbyWorld(), 0.5, 101, 0.5, 0, 0);
+    }
+
+    String lobbyName() { return mm.data.getString("names.svlobby", "&a&lSurvival Lobby"); }
+
+    /** /sv set lobby with no name: pick a map by clicking it. */
+    private void lobbyMenu(Player p) {
+        Menu m = new Menu("Choose survival lobby", 6).theme(Material.LIME_STAINED_GLASS_PANE);
+        List<String> list = mm.maps.names();
+        for (int i = 0; i < Math.min(45, list.size()); i++) {
+            String n = list.get(i);
+            m.set(i, item(Material.FILLED_MAP, "&a&l" + n, "&eClick to use as survival lobby"), e -> { p.closeInventory(); setLobby(p, n); });
+        }
+        m.set(49, item(Material.GRASS_BLOCK, "&fOriginal lobby"), e -> { p.closeInventory(); setLobby(p, "default"); });
+        m.open(p);
+    }
+
+    /** /sv set lobby <map|default> */
+    private void setLobby(Player p, String name) {
+        if (lobbyWorld() == null) { msg(p, "&cCreate survival first: /sv set <world>"); return; }
+        String standard = mm.data.getString("sv.world") + "_lobby";
+        boolean reset = name.equals("default");
+        String target = reset ? standard : name;
+        Location spawn = reset ? null : MultiMode.loc(mm.data.getString("maps." + name + ".spawn"));
+        World w = Bukkit.getWorld(target);
+        if (w == null || (!reset && spawn == null)) { msg(p, "&cUse a map name from /map, or 'default'."); return; }
+        if (mm.isLobby(w)) { msg(p, "&cThat map is your main lobby. Import a second copy under another name."); return; }
+        if (!isSv(w) && !w.getPlayers().isEmpty()) { msg(p, "&cEveryone must leave that map first."); return; }
+        List<String> old = mm.data.getStringList("sv.oldlobbies");
+        String previous = mm.data.getString("sv.lobbyworld");
+        if (!old.contains(previous)) old.add(previous);
+        old.remove(target);
+        mm.data.set("sv.oldlobbies", old);
+        mm.data.set("sv.lobbyworld", target);
+        mm.data.set("sv.lobbyspawn", spawn == null ? null : MultiMode.loc(spawn));
+        mm.data.set("maps." + target, null); // it is the survival lobby now, not a map
+        mm.save();
+        msg(p, "&aSurvival lobby changed. Use /slobby, then /sv set rtpbot and /sv set economybot.");
+    }
 
     /** A separate floating lobby that shares the survival inventory. */
     private void makeLobby(String name) {
         String n = mm.data.getString("sv.lobbyworld", name + "_lobby");
         World w = MultiMode.voidWorld(n);
         mm.data.set("sv.lobbyworld", n);
+        for (String o : mm.data.getStringList("sv.oldlobbies")) MultiMode.voidWorld(o);
         if (!mm.data.getBoolean("sv.lobbybuilt")) {
             for (int x = -10; x <= 10; x++)
                 for (int z = -10; z <= 10; z++) {
@@ -88,6 +130,7 @@ public class Survival implements Listener {
         if (mm.pvp.busy(p)) return;
         mm.bw.leave(p, false);
         p.teleport(lobbySpawn());
+        p.sendTitle(MultiMode.color(lobbyName()), "", 5, 40, 10);
         rtpMenu(p);
     }
 
@@ -125,6 +168,31 @@ public class Survival implements Listener {
     // ---------- separate survival inventory ----------
     private File file(Player p) { return new File(mm.getDataFolder(), "profiles/" + p.getUniqueId() + ".yml"); }
 
+    private void restore(Player p) {
+        YamlConfiguration y = YamlConfiguration.loadConfiguration(file(p));
+        if (y.getBoolean("stored")) {
+            p.getInventory().setContents(y.getList("items").toArray(new ItemStack[0]));
+            p.setLevel(y.getInt("level"));
+            p.setExp((float) y.getDouble("exp"));
+            p.setHealth(Math.min(20, y.getDouble("health")));
+            p.setFoodLevel(y.getInt("food"));
+            y.set("stored", false);
+            mm.saveYaml(y, file(p));
+        }
+    }
+
+    /** Someone who logged out in a map that later became the survival lobby still holds hub items. */
+    @EventHandler public void joined(PlayerJoinEvent e) {
+        Player p = e.getPlayer();
+        if (!in(p) || Arrays.stream(p.getInventory().getContents()).noneMatch(this::hubItem)) return;
+        p.getInventory().clear();
+        restore(p);
+    }
+
+    private boolean hubItem(ItemStack i) {
+        return i != null && i.hasItemMeta() && i.getItemMeta().getPersistentDataContainer().has(mm.itemKey, org.bukkit.persistence.PersistentDataType.STRING);
+    }
+
     @EventHandler public void changedWorld(PlayerChangedWorldEvent e) {
         Player p = e.getPlayer();
         boolean from = isSv(e.getFrom()), to = in(p);
@@ -147,16 +215,7 @@ public class Survival implements Listener {
             p.getInventory().clear();
             heal(p);
             p.setGameMode(GameMode.SURVIVAL);
-            YamlConfiguration y = YamlConfiguration.loadConfiguration(file(p));
-            if (y.getBoolean("stored")) {
-                p.getInventory().setContents(y.getList("items").toArray(new ItemStack[0]));
-                p.setLevel(y.getInt("level"));
-                p.setExp((float) y.getDouble("exp"));
-                p.setHealth(Math.min(20, y.getDouble("health")));
-                p.setFoodLevel(y.getInt("food"));
-                y.set("stored", false);
-                mm.saveYaml(y, file(p));
-            }
+            restore(p);
         } else {
             if (to) p.setGameMode(inLobby(p) ? GameMode.ADVENTURE : GameMode.SURVIVAL);
             return;
@@ -187,7 +246,7 @@ public class Survival implements Listener {
         if (e.getEntity() instanceof Player p && inLobby(p)) e.setCancelled(true);
     }
     @EventHandler public void fall(PlayerMoveEvent e) {
-        if (e.getTo() != null && e.getTo().getY() < 80 && inLobby(e.getPlayer())) {
+        if (e.getTo() != null && e.getTo().getY() < lobbySpawn().getY() - 40 && inLobby(e.getPlayer())) {
             e.getPlayer().setFallDistance(0);
             e.getPlayer().teleport(lobbySpawn());
         }
@@ -279,12 +338,29 @@ public class Survival implements Listener {
     private void admin(Player p, String[] a) {
         if (!p.hasPermission("mixalmix.admin")) { msg(p, "&cNo permission."); return; }
         if (a.length < 2 || !a[0].equalsIgnoreCase("set")) {
-            msg(p, "/sv set <world> | set shulker <crate> [static] | set economybot | set sellprice <coins> | set botname <name> | set econame <name>");
+            msg(p, "/sv set <world> | set shulker <crate> [static] | set lobby [map|default] | set lobbyname <name> | set rtpbot | set joinbot | set economybot | set sellprice <coins> | set botname <name> | set econame <name>");
             return;
         }
         String what = a[1].toLowerCase(), rest = String.join(" ", Arrays.copyOfRange(a, 2, a.length));
         switch (what) {
             case "botname" -> mm.rename("svjoin", rest);
+            case "lobby" -> { if (rest.isBlank()) lobbyMenu(p); else setLobby(p, rest.toLowerCase()); }
+            case "lobbyname" -> {
+                if (rest.isBlank()) { msg(p, "&c/sv set lobbyname <name> (colour codes with &)"); return; }
+                mm.data.set("names.svlobby", rest);
+                mm.save();
+                msg(p, "&aLobby name set to " + MultiMode.color(rest));
+            }
+            case "joinbot" -> {
+                if (world() == null) { msg(p, "&cCreate survival first: /sv set <world>"); return; }
+                if (in(p)) { msg(p, "&cStand in the main lobby or a map."); return; }
+                mm.spawnBot(p.getLocation(), "svjoin", p.getName());
+                msg(p, "&aSurvival join bot placed.");
+            }
+            case "rtpbot" -> {
+                if (!inLobby(p)) { msg(p, "&cStand in the survival lobby."); return; }
+                mm.spawnBot(p.getLocation(), "rtp", "Steve");
+            }
             case "econame" -> mm.rename("eco", rest);
             case "sellprice" -> {
                 Material m = p.getInventory().getItemInMainHand().getType();
