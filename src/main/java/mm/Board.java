@@ -50,6 +50,7 @@ public class Board {
             lines.add("&7BedWars wins: &e" + mm.pvp.stat(id, "bwwins"));
         }
         lines.add(" ");
+        if (mm.sv.inLobby(p)) lines.add(mm.sv.lobbyName());
         lines.add("&7Online: &f" + Bukkit.getOnlinePlayers().size());
         ChatColor[] unique = ChatColor.values();
         for (int i = 0; i < 15; i++) {
